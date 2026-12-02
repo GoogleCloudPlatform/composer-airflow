@@ -17,6 +17,7 @@
 # under the License.
 from __future__ import annotations
 
+import os
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -30,6 +31,7 @@ from airflow.models.dagcode import DagCode
 # To move it to a shared module.
 from airflow.utils.file import open_maybe_zipped
 from airflow.utils.session import create_session
+from tests.test_utils.asserts import assert_queries_count
 from tests.test_utils.db import clear_db_dag_code
 
 pytestmark = [pytest.mark.db_test, pytest.mark.skip_if_database_isolation_mode]
@@ -148,16 +150,57 @@ class TestDagCode:
             assert result.fileloc == example_dag.fileloc
             assert result.source_code is not None
 
-        with patch("airflow.models.dagcode.os.path.getmtime") as mock_mtime:
-            mock_mtime.return_value = (result.last_updated + timedelta(seconds=1)).timestamp()
+        with patch("airflow.models.dagcode.DagCode._get_code_from_file") as mock_code:
+            mock_code.return_value = "# dummy code"
+            example_dag.sync_to_db()
 
-            with patch("airflow.models.dagcode.DagCode._get_code_from_file") as mock_code:
-                mock_code.return_value = "# dummy code"
-                example_dag.sync_to_db()
+            with create_session() as session:
+                new_result = session.query(DagCode).filter(DagCode.fileloc == example_dag.fileloc).one()
 
-                with create_session() as session:
-                    new_result = session.query(DagCode).filter(DagCode.fileloc == example_dag.fileloc).one()
+                assert new_result.fileloc == example_dag.fileloc
+                assert new_result.source_code == "# dummy code"
+                assert new_result.last_updated > result.last_updated
 
-                    assert new_result.fileloc == example_dag.fileloc
-                    assert new_result.source_code == "# dummy code"
-                    assert new_result.last_updated > result.last_updated
+    @staticmethod
+    def _get_dag_code(fileloc):
+        with create_session() as session:
+            return session.query(DagCode).filter(DagCode.fileloc == fileloc).one()
+
+    @pytest.mark.parametrize(
+        "mtime_offset",
+        [
+            pytest.param(timedelta(seconds=-60), id="mtime-older-than-last-updated"),
+            pytest.param(timedelta(0), id="mtime-equal-to-last-updated"),
+        ],
+    )
+    def test_db_code_updated_on_dag_file_content_change_without_newer_mtime(self, tmp_path, mtime_offset):
+        """DagCode follows the content of the Dag file even if its mtime is not newer than last_updated."""
+        dag_file = tmp_path / "dag.py"
+        dag_file.write_text("# version 1")
+        fileloc = os.fspath(dag_file)
+        DagCode.bulk_sync_to_db([fileloc])
+        last_updated = self._get_dag_code(fileloc).last_updated
+
+        dag_file.write_text("# version 2")
+        mtime = (last_updated + mtime_offset).timestamp()
+        os.utime(dag_file, (mtime, mtime))
+        DagCode.bulk_sync_to_db([fileloc])
+
+        updated = self._get_dag_code(fileloc)
+        assert updated.source_code == "# version 2"
+        assert updated.last_updated > last_updated
+
+    def test_db_code_not_rewritten_when_dag_file_content_is_unchanged(self, tmp_path):
+        """A newer mtime of the Dag file alone does not rewrite DagCode."""
+        dag_file = tmp_path / "dag.py"
+        dag_file.write_text("# version 1")
+        fileloc = os.fspath(dag_file)
+        DagCode.bulk_sync_to_db([fileloc])
+        last_updated = self._get_dag_code(fileloc).last_updated
+
+        mtime = (last_updated + timedelta(seconds=60)).timestamp()
+        os.utime(dag_file, (mtime, mtime))
+        with assert_queries_count(1):
+            DagCode.bulk_sync_to_db([fileloc])
+
+        assert self._get_dag_code(fileloc).last_updated == last_updated

@@ -17,9 +17,7 @@
 from __future__ import annotations
 
 import logging
-import os
 import struct
-from datetime import datetime
 from typing import TYPE_CHECKING, Collection, Iterable
 
 from sqlalchemy import BigInteger, Column, String, Text, delete, select
@@ -30,7 +28,7 @@ from airflow.api_internal.internal_api_call import internal_api_call
 from airflow.exceptions import AirflowException, DagCodeNotFound
 from airflow.models.base import Base
 from airflow.utils import timezone
-from airflow.utils.file import correct_maybe_zipped, open_maybe_zipped
+from airflow.utils.file import open_maybe_zipped
 from airflow.utils.session import NEW_SESSION, provide_session
 from airflow.utils.sqlalchemy import UtcDateTime
 
@@ -119,14 +117,14 @@ class DagCode(Base):
 
         for fileloc in existing_filelocs:
             current_version = existing_orm_dag_codes_by_fileloc_hashes[filelocs_to_hashes[fileloc]]
-            file_mod_time = datetime.fromtimestamp(
-                os.path.getmtime(correct_maybe_zipped(fileloc)), tz=timezone.utc
-            )
+            source_code = cls._get_code_from_file(fileloc)
 
-            if file_mod_time > current_version.last_updated:
+            # Compare the content, not the mtime: a file synced from remote storage keeps the mtime
+            # of its upload, which can be older than or equal to ``last_updated``.
+            if source_code != current_version.source_code:
                 orm_dag_code = existing_orm_dag_codes_map[fileloc]
-                orm_dag_code.last_updated = file_mod_time
-                orm_dag_code.source_code = cls._get_code_from_file(orm_dag_code.fileloc)
+                orm_dag_code.last_updated = timezone.utcnow()
+                orm_dag_code.source_code = source_code
                 session.merge(orm_dag_code)
 
     @classmethod
