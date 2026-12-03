@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator
 
 from deprecated import deprecated
 from sqlalchemy import and_, delete, desc, func, inspect, not_, or_, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import lazyload, load_only, make_transient, selectinload
 from sqlalchemy.sql import expression
 
@@ -1362,7 +1362,13 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         )
 
         for dag_model in dag_models:
-            dag = self.dagbag.get_dag(dag_model.dag_id, session=session)
+            try:
+                dag = self.dagbag.get_dag(dag_model.dag_id, session=session)
+            except DBAPIError:
+                raise
+            except Exception:
+                self.log.exception("Failed to deserialize DAG '%s'", dag_model.dag_id)
+                continue
             if not dag:
                 self.log.error("DAG '%s' not found in serialized_dag table", dag_model.dag_id)
                 continue
@@ -1611,7 +1617,15 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
 
         _span = Trace.get_current_span()
         for dag_run in dag_runs:
-            dag = dag_run.dag = cached_get_dag(dag_run.dag_id)
+            try:
+                dag = dag_run.dag = cached_get_dag(dag_run.dag_id)
+            except DBAPIError:
+                raise
+            except Exception:
+                self.log.exception(
+                    "Failed to load Dag %s for queued run %s, skipping it", dag_run.dag_id, dag_run.run_id
+                )
+                continue
 
             if not dag:
                 self.log.error("DAG '%s' not found in serialized_dag table", dag_run.dag_id)
