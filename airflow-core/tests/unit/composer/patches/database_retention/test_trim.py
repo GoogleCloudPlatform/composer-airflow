@@ -18,10 +18,12 @@ import os
 import signal
 from datetime import timedelta
 from unittest import mock
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, func as sqlfunc, select, text
 
+from airflow import DAG
 from airflow._shared.timezones import timezone
 from airflow.composer.patches.database_retention.trim import (
     _count_and_log_num_rows,
@@ -32,6 +34,7 @@ from airflow.composer.patches.database_retention.trim import (
 )
 from airflow.jobs.job import Job
 from airflow.models import (
+    DagModel,
     DagRun,
     Deadline,
     HITLDetail,
@@ -42,10 +45,57 @@ from airflow.models import (
 )
 from airflow.models.asset import AssetEvent
 from airflow.models.backfill import Backfill, BackfillDagRun
+from airflow.models.connection_test import ConnectionTestRequest, ConnectionTestState
+from airflow.models.dag_version import DagVersion
+from airflow.models.dagbundle import DagBundleModel
+from airflow.models.dagcode import DagCode
+from airflow.models.deadline_alert import DeadlineAlert
 from airflow.models.errors import ParseImportError
+from airflow.models.serialized_dag import SerializedDagModel
+from airflow.models.task_state_store import TaskStateStoreModel
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.models.xcom import XComModel
 from airflow.sdk.definitions.deadline import AsyncCallback
+from airflow.serialization.serialized_objects import LazyDeserializedDAG
+
+
+def _create_dag_with_bundle(session, prefix):
+    bundle_name = f"bundle-{uuid4()}"
+    dag_id = f"{prefix}_{uuid4()}"
+    session.add(DagBundleModel(name=bundle_name))
+    session.flush()
+    session.add(DagModel(dag_id=dag_id, bundle_name=bundle_name))
+    session.flush()
+    return dag_id, bundle_name
+
+
+def _add_dag_version(session, dag_id, bundle_name, version_number, created_at, *, with_children=False):
+    dv = DagVersion(
+        dag_id=dag_id,
+        version_number=version_number,
+        bundle_name=bundle_name,
+        created_at=created_at,
+        last_updated=created_at,
+    )
+    session.add(dv)
+    session.flush()
+    alert_id = None
+    if with_children:
+        serdag = SerializedDagModel(LazyDeserializedDAG.from_dag(DAG(dag_id=dag_id)))
+        serdag.dag_version_id = dv.id
+        session.add(serdag)
+        session.flush()
+        alert = DeadlineAlert(
+            serialized_dag_id=serdag.id,
+            reference={"reference_type": "DagRunLogicalDateDeadline"},
+            interval={"seconds": 60},
+            callback_def={"path": "dummy"},
+        )
+        session.add(alert)
+        session.add(DagCode(dv, f"/tmp/{dag_id}.py", source_code=f"# v{version_number}"))
+        session.flush()
+        alert_id = alert.id
+    return dv, alert_id
 
 
 class TestTrim:
@@ -551,6 +601,373 @@ class TestTrim:
         assert session.scalar(select(sqlfunc.count()).select_from(AssetEvent)) == 2
         execute_trim(retention_days, batch_size=100, sleep_between_batches_seconds=0)
         assert session.scalar(select(sqlfunc.count()).select_from(AssetEvent)) == 2
+
+    @mock.patch.dict(
+        os.environ,
+        {
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES": "True",
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2": "True",
+        },
+    )
+    @mock.patch("airflow.composer.patches.database_retention.trim.logger")
+    def test_execute_trim_dag_version_and_children_bottom_up(self, mock_logger, session):
+        retention_days = 30
+        utcnow = timezone.utcnow()
+        expired_old = utcnow - timedelta(days=retention_days) - timedelta(seconds=1000)
+        expired_tied = utcnow - timedelta(days=retention_days) - timedelta(seconds=10)
+        recent = utcnow - timedelta(days=retention_days) + timedelta(seconds=10)
+
+        dag_all_expired, bundle = _create_dag_with_bundle(session, "dag_all_expired")
+        dag_with_recent = f"dag_with_recent_{uuid4()}"
+        session.add(DagModel(dag_id=dag_with_recent, bundle_name=bundle))
+        session.flush()
+
+        # v2 and v3 share the same created_at to verify latest is chosen by version_number.
+        dv_a1, alert_a1 = _add_dag_version(
+            session, dag_all_expired, bundle, 1, expired_old, with_children=True
+        )
+        _add_dag_version(session, dag_all_expired, bundle, 2, expired_tied)
+        dv_a3, alert_a3 = _add_dag_version(
+            session, dag_all_expired, bundle, 3, expired_tied, with_children=True
+        )
+        _add_dag_version(session, dag_with_recent, bundle, 1, expired_old)
+        dv_b2, _ = _add_dag_version(session, dag_with_recent, bundle, 2, recent)
+        session.commit()
+
+        dv_a3_id, dv_b2_id = dv_a3.id, dv_b2.id
+
+        execute_trim(retention_days, batch_size=100, sleep_between_batches_seconds=0)
+
+        assert session.scalars(select(DagVersion.id).where(DagVersion.dag_id == dag_all_expired)).all() == [
+            dv_a3_id
+        ]
+        assert session.scalars(select(DagVersion.id).where(DagVersion.dag_id == dag_with_recent)).all() == [
+            dv_b2_id
+        ]
+        assert session.scalars(
+            select(DeadlineAlert.id).where(DeadlineAlert.id.in_([alert_a1, alert_a3]))
+        ).all() == [alert_a3]
+        assert session.scalars(
+            select(SerializedDagModel.dag_version_id).where(SerializedDagModel.dag_id == dag_all_expired)
+        ).all() == [dv_a3_id]
+        assert session.scalars(
+            select(DagCode.dag_version_id).where(DagCode.dag_id == dag_all_expired)
+        ).all() == [dv_a3_id]
+
+        # Verify each child table pruned its own rows in bottom-up order (not via CASCADE).
+        completed_msg = "Airflow metadata cleanup completed for table '%s'. Removed a total of %s rows."
+        pruned = [
+            (call.args[1], int(call.args[2].replace(",", "")))
+            for call in mock_logger.info.call_args_list
+            if call.args
+            and call.args[0] == completed_msg
+            and call.args[1] in {"deadline_alert", "serialized_dag", "dag_code", "dag_version"}
+        ]
+        assert [name for name, _ in pruned] == ["deadline_alert", "serialized_dag", "dag_code", "dag_version"]
+        assert all(count >= 1 for _, count in pruned)
+
+    @mock.patch.dict(
+        os.environ,
+        {
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES": "True",
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2": "True",
+        },
+    )
+    def test_execute_trim_dag_version_skips_referenced_by_task_instance(self, session, create_task_instance):
+        retention_days = 30
+        utcnow = timezone.utcnow()
+        expired = utcnow - timedelta(days=retention_days) - timedelta(seconds=1000)
+        recent = utcnow - timedelta(days=retention_days) + timedelta(seconds=100)
+
+        dag_id = f"dag_ti_ref_{uuid4()}"
+        recent_ti = create_task_instance(dag_id=dag_id, run_id=f"recent_{uuid4()}")
+        recent_ti.dag_run.logical_date = recent
+        expired_ti = create_task_instance(
+            dag_id=dag_id, task_id=recent_ti.task_id, run_id=f"expired_{uuid4()}"
+        )
+        expired_ti.dag_run.logical_date = expired
+        session.flush()
+
+        bundle = session.scalar(select(DagModel.bundle_name).where(DagModel.dag_id == dag_id))
+        dv_pinned, pinned_alert = _add_dag_version(session, dag_id, bundle, 10, expired, with_children=True)
+        dv_released, released_alert = _add_dag_version(
+            session, dag_id, bundle, 11, expired, with_children=True
+        )
+        _add_dag_version(session, dag_id, bundle, 12, expired)  # latest version
+
+        # Recent TI keeps dv_pinned alive; expired TI is trimmed first, freeing dv_released.
+        recent_ti.dag_version_id = dv_pinned.id
+        expired_ti.dag_version_id = dv_released.id
+        session.commit()
+
+        pinned_id, released_id = dv_pinned.id, dv_released.id
+
+        execute_trim(retention_days, batch_size=100, sleep_between_batches_seconds=0)
+
+        for col in (DagVersion.id, SerializedDagModel.dag_version_id, DagCode.dag_version_id):
+            assert session.scalars(select(col).where(col.in_([pinned_id, released_id]))).all() == [pinned_id]
+        assert session.scalars(
+            select(DeadlineAlert.id).where(DeadlineAlert.id.in_([pinned_alert, released_alert]))
+        ).all() == [pinned_alert]
+
+    @mock.patch.dict(
+        os.environ,
+        {
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES": "True",
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2": "True",
+        },
+    )
+    def test_execute_trim_dag_version_nulls_dag_run_and_deadline_fks(self, session, create_task_instance):
+        async def dummy_callback():
+            pass
+
+        retention_days = 30
+        utcnow = timezone.utcnow()
+        expired = utcnow - timedelta(days=retention_days) - timedelta(seconds=1000)
+        recent = utcnow - timedelta(days=retention_days) + timedelta(seconds=100)
+
+        dag_id = f"dag_fk_null_{uuid4()}"
+        recent_ti = create_task_instance(dag_id=dag_id, run_id=f"recent_{uuid4()}")
+        recent_ti.dag_run.logical_date = recent
+        session.flush()
+
+        bundle = session.scalar(select(DagModel.bundle_name).where(DagModel.dag_id == dag_id))
+        dv_old, old_alert_id = _add_dag_version(session, dag_id, bundle, 10, expired, with_children=True)
+        _add_dag_version(session, dag_id, bundle, 11, expired)  # latest version
+
+        recent_ti.dag_run.created_dag_version_id = dv_old.id
+        recent_deadline = Deadline(
+            deadline_time=recent,
+            callback=AsyncCallback(dummy_callback),
+            dagrun_id=recent_ti.dag_run.id,
+            deadline_alert_id=old_alert_id,
+        )
+        session.add(recent_deadline)
+        session.commit()
+
+        recent_dr_id, recent_deadline_id, old_dv_id = recent_ti.dag_run.id, recent_deadline.id, dv_old.id
+
+        execute_trim(retention_days, batch_size=100, sleep_between_batches_seconds=0)
+
+        session.expire_all()
+        assert session.scalar(select(DagVersion.id).where(DagVersion.id == old_dv_id)) is None
+        assert session.scalar(select(DagRun.created_dag_version_id).where(DagRun.id == recent_dr_id)) is None
+        assert (
+            session.scalar(select(Deadline.deadline_alert_id).where(Deadline.id == recent_deadline_id))
+            is None
+        )
+
+    @mock.patch.dict(
+        os.environ,
+        {
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES": "True",
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2": "True",
+        },
+    )
+    @mock.patch("airflow.composer.patches.database_retention.tables.SERIALIZED_DAG_MAX_BATCH_SIZE", 2)
+    @mock.patch("airflow.composer.patches.database_retention.trim.logger")
+    def test_execute_trim_serialized_dag_respects_max_batch_size(self, mock_logger, session):
+        retention_days = 30
+        expired = timezone.utcnow() - timedelta(days=retention_days) - timedelta(seconds=1000)
+
+        dag_id, bundle = _create_dag_with_bundle(session, "dag_batched")
+        # 5 expired versions -> 4 serialized_dag rows deleted in 2 batches of 2 despite batch_size=15000.
+        versions = [
+            _add_dag_version(session, dag_id, bundle, i, expired, with_children=True)[0] for i in range(1, 6)
+        ]
+        session.commit()
+        latest_id = versions[-1].id
+
+        execute_trim(retention_days, batch_size=15000, sleep_between_batches_seconds=0)
+
+        assert session.scalars(select(DagVersion.id).where(DagVersion.dag_id == dag_id)).all() == [latest_id]
+        assert session.scalars(
+            select(SerializedDagModel.dag_version_id).where(SerializedDagModel.dag_id == dag_id)
+        ).all() == [latest_id]
+        progress_msg = "Airflow metadata cleanup in progress for table '%s'. Removed %s expired rows."
+        serdag_batches = [
+            call
+            for call in mock_logger.info.call_args_list
+            if call.args and call.args[0] == progress_msg and call.args[1] == "serialized_dag"
+        ]
+        assert len(serdag_batches) >= 2
+
+    @mock.patch.dict(
+        os.environ,
+        {
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES": "True",
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2": "True",
+        },
+    )
+    def test_execute_trim_connection_test_request_table(self, session):
+        retention_days = 30
+        utcnow = timezone.utcnow()
+        expired = utcnow - timedelta(days=retention_days) - timedelta(seconds=1000)
+        recent = utcnow - timedelta(days=retention_days) + timedelta(seconds=100)
+        prefix = f"conn_test_{uuid4()}_"
+
+        seeded: dict[str, object] = {}
+        for state in ConnectionTestState:
+            ct = ConnectionTestRequest(connection_id=f"{prefix}expired_{state.value}", conn_type="http")
+            ct.state = state
+            ct.created_at = expired
+            session.add(ct)
+            session.flush()
+            seeded[f"expired_{state.value}"] = ct.id
+
+        for state in (ConnectionTestState.SUCCESS, ConnectionTestState.FAILED):
+            ct = ConnectionTestRequest(connection_id=f"{prefix}recent_{state.value}", conn_type="http")
+            ct.state = state
+            ct.created_at = recent
+            session.add(ct)
+            session.flush()
+            seeded[f"recent_{state.value}"] = ct.id
+
+        session.commit()
+
+        execute_trim(retention_days, batch_size=100, sleep_between_batches_seconds=0)
+
+        survivors = set(
+            session.scalars(
+                select(ConnectionTestRequest.id).where(ConnectionTestRequest.connection_id.like(f"{prefix}%"))
+            ).all()
+        )
+        # In-flight states and recent terminal states survive; expired terminal states are deleted.
+        for key in (
+            "expired_pending",
+            "expired_queued",
+            "expired_running",
+            "recent_success",
+            "recent_failed",
+        ):
+            assert seeded[key] in survivors
+        for key in ("expired_success", "expired_failed"):
+            assert seeded[key] not in survivors
+
+    @mock.patch.dict(
+        os.environ,
+        {
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES": "True",
+            "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2": "True",
+        },
+    )
+    @mock.patch("airflow.composer.patches.database_retention.trim.logger")
+    def test_execute_trim_task_state_store_table(self, mock_logger, session, create_task_instance):
+        retention_days = 30
+        utcnow = timezone.utcnow()
+        expired = utcnow - timedelta(days=retention_days) - timedelta(seconds=1000)
+        recent = utcnow - timedelta(days=retention_days) + timedelta(seconds=100)
+
+        dag_id = f"dag_tss_{uuid4()}"
+        expired_ti = create_task_instance(dag_id=dag_id, run_id=f"expired_{uuid4()}")
+        expired_ti.dag_run.logical_date = expired
+        recent_ti = create_task_instance(
+            dag_id=dag_id, task_id=expired_ti.task_id, run_id=f"recent_{uuid4()}"
+        )
+        recent_ti.dag_run.logical_date = recent
+        session.flush()
+
+        expired_entry = TaskStateStoreModel(
+            dag_run_id=expired_ti.dag_run.id,
+            task_id=expired_ti.task_id,
+            map_index=-1,
+            key="k1",
+            dag_id=dag_id,
+            run_id=expired_ti.run_id,
+            value='"old"',
+            expires_at=None,
+        )
+        recent_entry = TaskStateStoreModel(
+            dag_run_id=recent_ti.dag_run.id,
+            task_id=recent_ti.task_id,
+            map_index=-1,
+            key="k1",
+            dag_id=dag_id,
+            run_id=recent_ti.run_id,
+            value='"new"',
+            expires_at=None,
+        )
+        session.add_all([expired_entry, recent_entry])
+        session.commit()
+        recent_entry_id = recent_entry.id
+
+        execute_trim(retention_days, batch_size=100, sleep_between_batches_seconds=0)
+
+        assert session.scalars(
+            select(TaskStateStoreModel.id).where(TaskStateStoreModel.dag_id == dag_id)
+        ).all() == [recent_entry_id]
+
+        # Verify task_state_store was explicitly pruned before dag_run (not via CASCADE).
+        completed_msg = "Airflow metadata cleanup completed for table '%s'. Removed a total of %s rows."
+        pruned = [
+            (call.args[1], int(call.args[2].replace(",", "")))
+            for call in mock_logger.info.call_args_list
+            if call.args and call.args[0] == completed_msg and call.args[1] in {"task_state_store", "dag_run"}
+        ]
+        assert [name for name, _ in pruned] == ["task_state_store", "dag_run"]
+        assert pruned[0][1] >= 1
+
+    @pytest.mark.parametrize(
+        "env_vars",
+        [
+            {
+                "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES": "True",
+                "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2": "False",
+            },
+            {
+                "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES": "False",
+                "AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2": "True",
+            },
+        ],
+        ids=["v2_disabled", "v1_disabled"],
+    )
+    def test_execute_trim_v2_tables_skipped_when_either_flag_disabled(self, session, env_vars):
+        retention_days = 30
+        expired = timezone.utcnow() - timedelta(days=retention_days) - timedelta(seconds=1000)
+
+        dag_id, bundle = _create_dag_with_bundle(session, "dag_flag_off")
+        conn_id = f"conn_flag_off_{uuid4()}"
+        _, alert_id = _add_dag_version(session, dag_id, bundle, 1, expired, with_children=True)
+        _add_dag_version(session, dag_id, bundle, 2, expired)
+
+        ct = ConnectionTestRequest(connection_id=conn_id, conn_type="http")
+        ct.state = ConnectionTestState.SUCCESS
+        ct.created_at = expired
+        session.add(ct)
+        session.commit()
+
+        with mock.patch.dict(os.environ, env_vars):
+            execute_trim(retention_days, batch_size=100, sleep_between_batches_seconds=0)
+
+        assert (
+            session.scalar(select(sqlfunc.count()).select_from(DagVersion).where(DagVersion.dag_id == dag_id))
+            == 2
+        )
+        assert (
+            session.scalar(
+                select(sqlfunc.count())
+                .select_from(SerializedDagModel)
+                .where(SerializedDagModel.dag_id == dag_id)
+            )
+            == 1
+        )
+        assert (
+            session.scalar(select(sqlfunc.count()).select_from(DagCode).where(DagCode.dag_id == dag_id)) == 1
+        )
+        assert (
+            session.scalar(
+                select(sqlfunc.count()).select_from(DeadlineAlert).where(DeadlineAlert.id == alert_id)
+            )
+            == 1
+        )
+        assert (
+            session.scalar(
+                select(sqlfunc.count())
+                .select_from(ConnectionTestRequest)
+                .where(ConnectionTestRequest.connection_id == conn_id)
+            )
+            == 1
+        )
 
     @mock.patch("signal.signal", autospec=True)
     def test_execute_trim_signals(self, signal_mock):

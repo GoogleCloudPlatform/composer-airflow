@@ -31,5 +31,8 @@ class Config:
         self.execution_time_str = execution_time.strftime("'%Y-%m-%d %H:%M:%S'")
         self.expiration_datetime = execution_time - timedelta(days=self.retention_days)
         self.trim_af3_tables = os.getenv("AIRFLOW3_DATABASE_RETENTION_NEW_TABLES", "False").lower() == "true"
+        self.trim_af3_tables_v2 = (
+            os.getenv("AIRFLOW3_DATABASE_RETENTION_NEW_TABLES_V2", "False").lower() == "true"
+        )
 
-        self.tables = tables_to_trim(self.trim_af3_tables)
+        self.tables = tables_to_trim(self.trim_af3_tables, self.trim_af3_tables_v2)

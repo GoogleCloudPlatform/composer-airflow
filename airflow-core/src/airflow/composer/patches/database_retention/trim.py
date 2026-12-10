@@ -129,6 +129,7 @@ def _trim_table(session, table, config, batch_size, sleep_between_batches_second
     """Delete expired rows from a given table."""
     table_name = table["airflow_db_model"].__tablename__
     primary_key = get_table_primary_key(table)
+    effective_batch_size = min(batch_size, table.get("max_batch_size", batch_size))
     filter_criterion = _prepare_filter_criterion(session, table, primary_key, config.expiration_datetime)
 
     def _count_rows():
@@ -138,7 +139,9 @@ def _trim_table(session, table, config, batch_size, sleep_between_batches_second
 
     def _trim_batch(_session):
         """Delete a batch of expired rows."""
-        table_with_filter_and_limit = _session.query(*primary_key).filter(*filter_criterion).limit(batch_size)
+        table_with_filter_and_limit = (
+            _session.query(*primary_key).filter(*filter_criterion).limit(effective_batch_size)
+        )
         num_removed = (
             _session.query(table["airflow_db_model"])
             .filter(tuple_(*primary_key).in_(table_with_filter_and_limit))

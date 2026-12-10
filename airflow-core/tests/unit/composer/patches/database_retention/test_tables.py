@@ -57,6 +57,45 @@ class TestTables:
             "backfill",
         ]
 
+    def test_tables_to_trim_order_with_new_tables_v2(self):
+        tables = tables_to_trim(trim_af3_tables=True, trim_af3_tables_v2=True)
+
+        assert [t["airflow_db_model"].__tablename__ for t in tables] == [
+            "job",
+            "log",
+            "import_error",
+            "asset_event",
+            "xcom",
+            "rendered_task_instance_fields",
+            "task_reschedule",
+            "task_instance_history",
+            "hitl_detail",
+            "task_instance",
+            "deadline",
+            "backfill_dag_run",
+            "task_state_store",
+            "dag_run",
+            "backfill",
+            "deadline_alert",
+            "serialized_dag",
+            "dag_code",
+            "dag_version",
+            "connection_test_request",
+        ]
+
+    def test_tables_to_trim_v2_skipped_when_new_tables_disabled(self):
+        tables = tables_to_trim(trim_af3_tables=False, trim_af3_tables_v2=True)
+
+        assert [t["airflow_db_model"].__tablename__ for t in tables] == [
+            "job",
+            "log",
+            "import_error",
+            "xcom",
+            "rendered_task_instance_fields",
+            "task_instance",
+            "dag_run",
+        ]
+
     def test_get_table_primary_key_id(self):
         assert get_table_primary_key(_compile_table_data(Job, Job.latest_heartbeat)) == [Job.id]
 

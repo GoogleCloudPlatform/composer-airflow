@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from sqlalchemy import exists
 from sqlalchemy.ext.associationproxy import association_proxy
+from sqlalchemy.orm import aliased
 
 from airflow.jobs.job import Job
 from airflow.models import (
@@ -29,9 +30,40 @@ from airflow.models import (
 )
 from airflow.models.asset import AssetEvent
 from airflow.models.backfill import Backfill, BackfillDagRun
+from airflow.models.connection_test import ConnectionTestRequest, ConnectionTestState
+from airflow.models.dag_version import DagVersion
+from airflow.models.dagcode import DagCode
+from airflow.models.deadline_alert import DeadlineAlert
 from airflow.models.errors import ParseImportError
+from airflow.models.serialized_dag import SerializedDagModel
+from airflow.models.task_state_store import TaskStateStoreModel
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.models.xcom import XComModel
+
+# Cap serialized_dag delete batches because each row can hold multi-MB TOAST
+# payloads (e.g. XL/XXL environments pass batch_size=15,000).
+SERIALIZED_DAG_MAX_BATCH_SIZE = 100
+
+
+def _eligible_dag_version_filter(exp_dt):
+    """
+    Return filter matching DagVersion rows eligible for deletion.
+
+    A DagVersion is eligible when it is older than ``exp_dt``, a newer version
+    exists for the same DAG (keeping the latest version per DAG), and no
+    TaskInstance still references it (ON DELETE RESTRICT). Shared across
+    dag_version and its child tables (deadline_alert, serialized_dag, dag_code)
+    so children are never deleted for a kept dag_version row.
+    """
+    newer_dag_version = aliased(DagVersion)
+    return (
+        (DagVersion.created_at < exp_dt)
+        & exists().where(
+            (newer_dag_version.dag_id == DagVersion.dag_id)
+            & (newer_dag_version.version_number > DagVersion.version_number)
+        )
+        & ~exists().where(TaskInstance.dag_version_id == DagVersion.id)
+    )
 
 
 def _add_associations():
@@ -51,7 +83,7 @@ def _add_associations():
     BackfillDagRun.db_trim_created_at = association_proxy("backfill", "created_at")
 
 
-def tables_to_trim(trim_af3_tables: bool = False):
+def tables_to_trim(trim_af3_tables: bool = False, trim_af3_tables_v2: bool = False):
     """
     Return list of tables to trim.
 
@@ -60,11 +92,15 @@ def tables_to_trim(trim_af3_tables: bool = False):
     """
     if trim_af3_tables:
         _add_associations()
-        return [
-            _compile_table_data(Job, Job.latest_heartbeat),
-            _compile_table_data(Log, Log.dttm),
-            _compile_table_data(ParseImportError, ParseImportError.timestamp),
-            _compile_table_data(AssetEvent, AssetEvent.timestamp),
+
+    # (enabled, table_config) pairs listed in bottom-up pruning order.
+    tables = [
+        (True, _compile_table_data(Job, Job.latest_heartbeat)),
+        (True, _compile_table_data(Log, Log.dttm)),
+        (True, _compile_table_data(ParseImportError, ParseImportError.timestamp)),
+        (trim_af3_tables, _compile_table_data(AssetEvent, AssetEvent.timestamp)),
+        (
+            True,
             _compile_table_data(
                 XComModel,
                 XComModel.logical_date,
@@ -77,6 +113,9 @@ def tables_to_trim(trim_af3_tables: bool = False):
                     ]
                 },
             ),
+        ),
+        (
+            True,
             _compile_table_data(
                 RenderedTaskInstanceFields,
                 RenderedTaskInstanceFields.logical_date,
@@ -89,6 +128,9 @@ def tables_to_trim(trim_af3_tables: bool = False):
                     ],
                 },
             ),
+        ),
+        (
+            trim_af3_tables,
             _compile_table_data(
                 TaskReschedule,
                 None,
@@ -101,13 +143,19 @@ def tables_to_trim(trim_af3_tables: bool = False):
                     )
                 },
             ),
+        ),
+        (
+            trim_af3_tables,
             _compile_table_data(
                 TaskInstanceHistory,
-                TaskInstanceHistory.db_trim_logical_date,
+                TaskInstanceHistory.db_trim_logical_date if trim_af3_tables else None,
                 {
                     "primary_key": [TaskInstanceHistory.task_instance_id],
                 },
             ),
+        ),
+        (
+            trim_af3_tables,
             _compile_table_data(
                 HITLDetail,
                 None,
@@ -121,6 +169,9 @@ def tables_to_trim(trim_af3_tables: bool = False):
                     ),
                 },
             ),
+        ),
+        (
+            True,
             _compile_table_data(
                 TaskInstance,
                 TaskInstance.logical_date,
@@ -133,47 +184,103 @@ def tables_to_trim(trim_af3_tables: bool = False):
                     ],
                 },
             ),
-            _compile_table_data(Deadline, Deadline.db_trim_logical_date),
-            _compile_table_data(BackfillDagRun, BackfillDagRun.db_trim_created_at),
-            _compile_table_data(DagRun, DagRun.logical_date, {"keep_last": True}),
-            _compile_table_data(Backfill, Backfill.created_at),
-        ]
-
-    return [
-        _compile_table_data(Job, Job.latest_heartbeat),
-        _compile_table_data(Log, Log.dttm),
-        _compile_table_data(ParseImportError, ParseImportError.timestamp),
-        _compile_table_data(
-            XComModel,
-            XComModel.logical_date,
-            {"primary_key": [XComModel.dag_run_id, XComModel.task_id, XComModel.map_index, XComModel.key]},
         ),
-        _compile_table_data(
-            RenderedTaskInstanceFields,
-            RenderedTaskInstanceFields.logical_date,
-            {
-                "primary_key": [
-                    RenderedTaskInstanceFields.dag_id,
-                    RenderedTaskInstanceFields.task_id,
-                    RenderedTaskInstanceFields.run_id,
-                    RenderedTaskInstanceFields.map_index,
-                ],
-            },
+        (
+            trim_af3_tables,
+            _compile_table_data(
+                Deadline,
+                Deadline.db_trim_logical_date if trim_af3_tables else None,
+            ),
         ),
-        _compile_table_data(
-            TaskInstance,
-            TaskInstance.logical_date,
-            {
-                "primary_key": [
-                    TaskInstance.dag_id,
-                    TaskInstance.task_id,
-                    TaskInstance.run_id,
-                    TaskInstance.map_index,
-                ],
-            },
+        (
+            trim_af3_tables,
+            _compile_table_data(
+                BackfillDagRun,
+                BackfillDagRun.db_trim_created_at if trim_af3_tables else None,
+            ),
         ),
-        _compile_table_data(DagRun, DagRun.logical_date, {"keep_last": True}),
+        (
+            trim_af3_tables and trim_af3_tables_v2,
+            _compile_table_data(
+                TaskStateStoreModel,
+                None,
+                {
+                    "custom_filter": lambda exp_dt: exists().where(
+                        (DagRun.id == TaskStateStoreModel.dag_run_id) & (DagRun.logical_date < exp_dt)
+                    ),
+                },
+            ),
+        ),
+        (True, _compile_table_data(DagRun, DagRun.logical_date, {"keep_last": True})),
+        (trim_af3_tables, _compile_table_data(Backfill, Backfill.created_at)),
+        (
+            trim_af3_tables and trim_af3_tables_v2,
+            _compile_table_data(
+                DeadlineAlert,
+                None,
+                {
+                    "custom_filter": lambda exp_dt: exists().where(
+                        (SerializedDagModel.id == DeadlineAlert.serialized_dag_id)
+                        & (DagVersion.id == SerializedDagModel.dag_version_id)
+                        & _eligible_dag_version_filter(exp_dt)
+                    ),
+                },
+            ),
+        ),
+        (
+            trim_af3_tables and trim_af3_tables_v2,
+            _compile_table_data(
+                SerializedDagModel,
+                None,
+                {
+                    "max_batch_size": SERIALIZED_DAG_MAX_BATCH_SIZE,
+                    "custom_filter": lambda exp_dt: exists().where(
+                        (DagVersion.id == SerializedDagModel.dag_version_id)
+                        & _eligible_dag_version_filter(exp_dt)
+                    ),
+                },
+            ),
+        ),
+        (
+            trim_af3_tables and trim_af3_tables_v2,
+            _compile_table_data(
+                DagCode,
+                None,
+                {
+                    "custom_filter": lambda exp_dt: exists().where(
+                        (DagVersion.id == DagCode.dag_version_id) & _eligible_dag_version_filter(exp_dt)
+                    ),
+                },
+            ),
+        ),
+        (
+            trim_af3_tables and trim_af3_tables_v2,
+            _compile_table_data(
+                DagVersion,
+                None,
+                {
+                    "custom_filter": _eligible_dag_version_filter,
+                },
+            ),
+        ),
+        (
+            trim_af3_tables and trim_af3_tables_v2,
+            _compile_table_data(
+                ConnectionTestRequest,
+                None,
+                {
+                    "custom_filter": lambda exp_dt: (
+                        ConnectionTestRequest.state.in_(
+                            [ConnectionTestState.SUCCESS.value, ConnectionTestState.FAILED.value]
+                        )
+                        & (ConnectionTestRequest.created_at < exp_dt)
+                    ),
+                },
+            ),
+        ),
     ]
+
+    return [table for enabled, table in tables if enabled]
 
 
 def get_table_primary_key(table):
