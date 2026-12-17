@@ -18,9 +18,13 @@ import datetime
 from unittest import mock
 
 import pytest
+import requests
 from kubernetes.client import models as k8s
 
 from airflow.composer.kubernetes.pod_manager import (
+    MAX_PEER_VM_LOGS_READ_FAILURES_AFTER_TERMINATION,
+    PEER_VM_LOGS_REQUEST_TIMEOUT,
+    PeerVmLogsEndpointUnreachableException,
     _composer_await_container_completion,
     _composer_container_is_running,
     _composer_extract_xcom_json,
@@ -30,6 +34,7 @@ from airflow.composer.kubernetes.pod_manager import (
     _composer_read_pod,
     _get_container_state_from_peer_vm_container_status,
     _stream_peer_vm_logs,
+    _write_logs_from_peer_vm,
     patch_fetch_container_logs,
     patch_read_pod,
 )
@@ -181,8 +186,9 @@ class TestPodManager:
         is_base_container_terminated_mock_side_effect.call_counter = 0
         is_base_container_terminated_mock.side_effect = is_base_container_terminated_mock_side_effect
 
-        def requests_get_side_effect(url, params=None):
+        def requests_get_side_effect(url, params=None, timeout=None):
             requests_get_side_effect.call_counter += 1
+            assert timeout == PEER_VM_LOGS_REQUEST_TIMEOUT
             # 3 calls before termination + 10 calls after termination = 13 calls in total.
             assert requests_get_side_effect.call_counter <= 13
             if requests_get_side_effect.call_counter == 1:
@@ -258,7 +264,9 @@ class TestPodManager:
                     ),
                 )
             elif requests_get_side_effect.call_counter >= 6:
-                raise Exception("Connection refused")
+                # Unexpected errors are only logged and fetching continues. Connection errors and timeouts
+                # after termination stop it.
+                raise Exception("Unexpected error")
 
         requests_get_side_effect.call_counter = 0
         requests_mock.get = mock.Mock(side_effect=requests_get_side_effect)
@@ -306,7 +314,7 @@ class TestPodManager:
         is_base_container_terminated_mock_side_effect.call_counter = 0
         is_base_container_terminated_mock.side_effect = is_base_container_terminated_mock_side_effect
 
-        def requests_get_side_effect(url, params=None):
+        def requests_get_side_effect(url, params=None, timeout=None):
             return mock.Mock(
                 status_code=200,
                 json=mock.Mock(return_value={"logs": []}),
@@ -350,7 +358,7 @@ class TestPodManager:
         pod_mock = mock.Mock()
         is_base_container_terminated_mock.side_effect = exception(error)
 
-        def requests_get_side_effect(url, params=None):
+        def requests_get_side_effect(url, params=None, timeout=None):
             requests_get_side_effect.call_counter += 1
             assert requests_get_side_effect.call_counter <= 10
             if requests_get_side_effect.call_counter == 1:
@@ -387,6 +395,158 @@ class TestPodManager:
             mock.call("Y"),
             mock.call("Z"),
         ]
+
+    @pytest.mark.parametrize(
+        "exception",
+        [
+            requests.exceptions.ConnectTimeout("connect timeout"),
+            requests.exceptions.ConnectionError("no route to host"),
+            requests.exceptions.ReadTimeout("read timeout"),
+        ],
+    )
+    @mock.patch("airflow.composer.kubernetes.pod_manager.time.sleep", autospec=True)
+    @mock.patch("airflow.composer.kubernetes.pod_manager.requests", autospec=True)
+    @mock.patch(
+        "airflow.composer.kubernetes.pod_manager.is_kubernetes_pod_operator_base_container_terminated",
+        autospec=True,
+    )
+    def test_stream_peer_vm_logs_stops_when_peer_vm_unreachable_after_termination(
+        self, is_base_container_terminated_mock, requests_mock, time_sleep_mock, exception
+    ):
+        self_mock = mock.Mock()
+        pod_mock = mock.Mock()
+        is_base_container_terminated_mock.side_effect = PeerVmPlaceholderPodShutDownException("pod shut down")
+        requests_mock.get = mock.Mock(side_effect=exception)
+
+        _stream_peer_vm_logs(
+            self_mock,
+            pod=pod_mock,
+            container_name="base",
+            peer_vm_endpoint="10.5.0.1",
+            after_timestamp="2023-05-02T10:11:12.0Z",
+        )
+
+        # The tolerated failures + the last one that stops fetching logs.
+        expected_calls_count = MAX_PEER_VM_LOGS_READ_FAILURES_AFTER_TERMINATION + 1
+        expected_call = mock.call(
+            "http://10.5.0.1:9080/logs",
+            params={
+                "container_name": "base",
+                "after_timestamp": "2023-05-02T10:11:12.0Z",
+                "max_log_lines": 1000,
+            },
+            timeout=PEER_VM_LOGS_REQUEST_TIMEOUT,
+        )
+        assert requests_mock.get.call_args_list == [expected_call] * expected_calls_count
+        assert time_sleep_mock.call_args_list == [mock.call(10)] + [mock.call(1)] * expected_calls_count
+        self_mock.log.warning.assert_called_once()
+
+    @mock.patch("airflow.composer.kubernetes.pod_manager.time.sleep", autospec=True)
+    @mock.patch("airflow.composer.kubernetes.pod_manager.requests", autospec=True)
+    @mock.patch(
+        "airflow.composer.kubernetes.pod_manager.is_kubernetes_pod_operator_base_container_terminated",
+        autospec=True,
+    )
+    def test_stream_peer_vm_logs_resets_read_failures_after_successful_read(
+        self, is_base_container_terminated_mock, requests_mock, time_sleep_mock
+    ):
+        # Failures are counted only while consecutive, so a successful read in between resets the count.
+        self_mock = mock.Mock()
+        pod_mock = mock.Mock()
+        is_base_container_terminated_mock.side_effect = PeerVmPlaceholderPodShutDownException("pod shut down")
+        success_response = mock.Mock(
+            status_code=200,
+            json=mock.Mock(return_value={"logs": ["2023-05-02T10:11:13.0Z stdout F A"]}),
+        )
+        requests_mock.get = mock.Mock(
+            side_effect=[
+                requests.exceptions.ConnectTimeout("connect timeout"),
+                requests.exceptions.ReadTimeout("read timeout"),
+                success_response,
+                requests.exceptions.ConnectTimeout("connect timeout"),
+                requests.exceptions.ReadTimeout("read timeout"),
+                requests.exceptions.ConnectionError("no route to host"),
+            ]
+        )
+
+        _stream_peer_vm_logs(
+            self_mock,
+            pod=pod_mock,
+            container_name="base",
+            peer_vm_endpoint="10.5.0.1",
+            after_timestamp="2023-05-02T10:11:12.0Z",
+        )
+
+        assert requests_mock.get.call_count == 6
+        self_mock.log.info.assert_called_once_with("A")
+        self_mock.log.warning.assert_called_once()
+        assert "no route to host" in str(self_mock.log.warning.call_args)
+
+    @mock.patch("airflow.composer.kubernetes.pod_manager.time.sleep", autospec=True)
+    @mock.patch("airflow.composer.kubernetes.pod_manager.requests", autospec=True)
+    @mock.patch(
+        "airflow.composer.kubernetes.pod_manager.is_kubernetes_pod_operator_base_container_terminated",
+        autospec=True,
+    )
+    def test_stream_peer_vm_logs_continues_when_peer_vm_unreachable_before_termination(
+        self, is_base_container_terminated_mock, requests_mock, time_sleep_mock
+    ):
+        # Before termination an unreachable logs endpoint may be transient, so streaming goes on.
+        self_mock = mock.Mock()
+        pod_mock = mock.Mock()
+        is_base_container_terminated_mock.side_effect = [False, True]
+
+        def requests_get_side_effect(url, params=None, timeout=None):
+            requests_get_side_effect.call_counter += 1
+            if requests_get_side_effect.call_counter == 1:
+                raise requests.exceptions.ConnectTimeout("connect timeout")
+            return mock.Mock(
+                status_code=200,
+                json=mock.Mock(return_value={"logs": ["2023-05-02T10:11:12.0Z stdout F A"]}),
+            )
+
+        requests_get_side_effect.call_counter = 0
+        requests_mock.get = mock.Mock(side_effect=requests_get_side_effect)
+
+        _stream_peer_vm_logs(
+            self_mock,
+            pod=pod_mock,
+            container_name="base",
+            peer_vm_endpoint="10.5.0.1",
+            after_timestamp="2023-05-02T10:11:12.0Z",
+        )
+
+        # 1 call before termination + 10 calls after termination.
+        assert requests_mock.get.call_count == 11
+        self_mock.log.warning.assert_not_called()
+
+    @mock.patch("airflow.composer.kubernetes.pod_manager.requests", autospec=True)
+    def test_write_logs_from_peer_vm_unreachable(self, requests_mock):
+        self_mock = mock.Mock()
+        requests_mock.get = mock.Mock(side_effect=requests.exceptions.ConnectTimeout("connect timeout"))
+
+        # By default the error is only logged, e.g. for the single call in the deferrable mode.
+        assert (
+            _write_logs_from_peer_vm(self_mock, "base", "10.5.0.1", "2023-05-02T10:11:12.0Z")
+            == "2023-05-02T10:11:12.0Z"
+        )
+
+        with pytest.raises(PeerVmLogsEndpointUnreachableException, match="connect timeout"):
+            _write_logs_from_peer_vm(
+                self_mock, "base", "10.5.0.1", "2023-05-02T10:11:12.0Z", raise_if_unreachable=True
+            )
+
+    @mock.patch("airflow.composer.kubernetes.pod_manager.requests", autospec=True)
+    def test_write_logs_from_peer_vm_other_exception_not_raised(self, requests_mock):
+        self_mock = mock.Mock()
+        requests_mock.get = mock.Mock(side_effect=ValueError("unexpected"))
+
+        assert (
+            _write_logs_from_peer_vm(
+                self_mock, "base", "10.5.0.1", "2023-05-02T10:11:12.0Z", raise_if_unreachable=True
+            )
+            == "2023-05-02T10:11:12.0Z"
+        )
 
     @pytest.mark.parametrize(
         "original_container_names, expected_container_names",

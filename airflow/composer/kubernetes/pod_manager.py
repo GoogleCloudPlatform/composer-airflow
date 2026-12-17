@@ -34,6 +34,7 @@ from kubernetes.client.models import (
     V1ContainerStateWaiting,
     V1ContainerStatus,
 )
+from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 
 from airflow.composer.kubernetes.utils import (
     PEER_VM_ENDPOINT_ANNOTATION,
@@ -68,6 +69,18 @@ SLEEP_BETWEEN_PEER_VM_LOGS_STREAMING_ITERATIONS = 1
 # This accounts for the potential delay between the container's termination and its logs
 # becoming available due to Fluent Bit log collection delays on the Peer VM.
 FETCH_LOGS_ITERATIONS_AFTER_TERMINATION = 10
+
+# Timeouts in seconds (connect, read) for requests to the Peer VM logs endpoint.
+PEER_VM_LOGS_REQUEST_TIMEOUT = (5, 30)
+
+# The number of consecutive failed attempts to read logs from an unreachable Peer VM that are tolerated after
+# the base container has terminated. Fetching logs stops on the next consecutive failure. This prevents
+# transient network issues from stopping it prematurely.
+MAX_PEER_VM_LOGS_READ_FAILURES_AFTER_TERMINATION = 2
+
+
+class PeerVmLogsEndpointUnreachableException(Exception):
+    """Exception raised when the Peer VM logs endpoint can't be reached, e.g. the Peer VM was deleted."""
 
 
 def patch_fetch_container_logs():
@@ -142,6 +155,7 @@ def _stream_peer_vm_logs(self, pod, container_name, peer_vm_endpoint, after_time
 
     is_terminated = False
     post_termination_iterations = 0
+    consecutive_read_failures = 0
 
     while True:
         if not is_terminated:
@@ -158,7 +172,28 @@ def _stream_peer_vm_logs(self, pod, container_name, peer_vm_endpoint, after_time
 
         time.sleep(SLEEP_BETWEEN_PEER_VM_LOGS_STREAMING_ITERATIONS)
 
-        after_timestamp = _write_logs_from_peer_vm(self, container_name, peer_vm_endpoint, after_timestamp)
+        try:
+            after_timestamp = _write_logs_from_peer_vm(
+                self,
+                container_name,
+                peer_vm_endpoint,
+                after_timestamp,
+                raise_if_unreachable=is_terminated,
+            )
+        except PeerVmLogsEndpointUnreachableException as e:
+            consecutive_read_failures += 1
+            if consecutive_read_failures > MAX_PEER_VM_LOGS_READ_FAILURES_AFTER_TERMINATION:
+                self.log.warning(
+                    "Stopped fetching container logs: the VM of the finished pod is no longer reachable "
+                    "(%s consecutive failed attempts, last error: %s). "
+                    "The last lines of the container logs may be missing.",
+                    consecutive_read_failures,
+                    e,
+                )
+                break
+            self.log.debug("Failed to read logs from the VM of the finished pod, will retry: %s", e)
+        else:
+            consecutive_read_failures = 0
 
         if is_terminated:
             post_termination_iterations += 1
@@ -166,7 +201,9 @@ def _stream_peer_vm_logs(self, pod, container_name, peer_vm_endpoint, after_time
                 break
 
 
-def _write_logs_from_peer_vm(self, container_name, peer_vm_endpoint, after_timestamp):
+def _write_logs_from_peer_vm(
+    self, container_name, peer_vm_endpoint, after_timestamp, raise_if_unreachable: bool = False
+):
     """
     Write container logs from Peer VM to self.log logger.
 
@@ -174,8 +211,13 @@ def _write_logs_from_peer_vm(self, container_name, peer_vm_endpoint, after_times
         container_name: name of the container to read logs.
         peer_vm_endpoint: endpoint of the Peer VM, to retrieve logs.
         after_timestamp: timestamp since query logs in RFC 3339 format.
+        raise_if_unreachable: raise PeerVmLogsEndpointUnreachableException instead of only logging it if
+            the Peer VM logs endpoint can't be connected to or doesn't respond in time.
     Returns:
         Timestamp of the last available log string.
+    Raises:
+        PeerVmLogsEndpointUnreachableException: if raise_if_unreachable is set and the Peer VM logs endpoint
+            is unreachable.
     """
     url = f"http://{peer_vm_endpoint}:9080/logs"
     params = {
@@ -185,7 +227,11 @@ def _write_logs_from_peer_vm(self, container_name, peer_vm_endpoint, after_times
     }
     self.log.debug("Reading logs, url: %s, params: %s", url, params)
     try:
-        response = requests.get(url, params=params)
+        response = requests.get(url, params=params, timeout=PEER_VM_LOGS_REQUEST_TIMEOUT)
+    except (RequestsConnectionError, RequestsTimeout) as e:
+        if raise_if_unreachable:
+            raise PeerVmLogsEndpointUnreachableException(str(e)) from e
+        self.log.debug("Exception occurred on request: %s", e)
     except Exception as e:
         self.log.debug("Exception occurred on request: %s", e)
     else:
