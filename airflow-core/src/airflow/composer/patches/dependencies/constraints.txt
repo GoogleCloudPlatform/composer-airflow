@@ -31,6 +31,10 @@ google-cloud-datastore>=2.21.0
 google-cloud-documentai>=3.7.0
 google-cloud-filestore>=1.14.0
 google-cloud-firestore>=2.23.0
+# kubernetes 37.0+ migrates models to Pydantic v2 (strict string types, removes _<attr> and local_vars_configuration),
+# breaking Composer and Airflow 3.3.1 unit tests.
+# TODO(Internal bug): remove once Composer and Airflow tests are updated for kubernetes 37.x.
+kubernetes<37.0.0
 litellm>=1.83.7 # This is to deal with multiple CVEs
 pandas<3.0.0  # pandas 3.0 breaks DataFrame serialization (qualname change). TODO: remove when upstream Airflow supports Pandas 3.0
 pip==26.2.2  # SV (Internal bug)

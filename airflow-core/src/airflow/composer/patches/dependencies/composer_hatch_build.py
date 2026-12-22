@@ -23,7 +23,8 @@ if TYPE_CHECKING:
     from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 COMPOSER_DEPENDENCIES = [
-    "apache-airflow-client",
+    # TODO: Update apache-airflow-client version pin when releasing a new Airflow version.
+    "apache-airflow-client==3.3.1",
     "apache-airflow-ctl",
     "apache-airflow-providers-apache-beam",
     "apache-airflow-providers-celery",
