@@ -516,10 +516,12 @@ COMPOSER_DEPENDENCIES = [
     "celery<5.7.0",
     "confluent-kafka",
     "crcmod<2.0",
-    "cryptography",
+    # cryptography 51.0+ moved MultiFernet to a Rust class rejecting _fernet.is_encrypted
+    # assignment in airflow/models/crypto.py. TODO(Internal bug): remove once fixed.
+    "cryptography<51.0.0",
     "dbt-adapters>=1.22.5",  # Only as a constraint to help pip resolver
     "dbt-bigquery>=1.11.0",  # Composer dependency, constraint to help pip resolver
-    "dbt-core>=1.10.20",  # Composer dependency, constraint to help pip resolver
+    "dbt-core>=1.10.20,!=1.13.0b1",  # Composer dependency, constraint to help pip resolver
     "firebase-admin",
     "flask_limiter<=3.12",  # Only as a constraint
     # Due to security vulnerability Flower version >= 2.0.0 required.
@@ -539,13 +541,19 @@ COMPOSER_DEPENDENCIES = [
     "google-cloud-firestore",
     "google-cloud-pubsublite<1.0.0",
     "keyrings.google-artifactregistry-auth",
+    # kubernetes 37.0+ migrates models to Pydantic v2, breaking V1Pod pickling and tests.
+    # TODO(Internal bug): remove once Composer and Airflow tests support kubernetes 37.x.
+    "kubernetes<37.0.0",
     "numpy<2.0.0",  # Only as a constraint
     "orchestration-pipelines",
     "pandas<=2.1.4",  # Only as a constraint
-    "paramiko<=3.5.1",  # Only as a constraint
     "pip==26.2.2",  # SV (Internal bug)
     "pyOpenSSL",
     "pipdeptree",
+    # Only as a constraint: pyarrow 26.0+ requires NumPy >= 2.0 at runtime (without declaring it
+    # in wheel metadata), conflicting with numpy<2.0.0 / pandas<=2.1.4 on 2.11.1.
+    # TODO: remove when Airflow 2.11.1 moves to NumPy 2.x or is no longer supported.
+    "pyarrow<26.0.0",
     "pygments>2.15.0",
     "setuptools>=78.1.1",  # Only as a constraint to avoid vulnerabilities
     # Only as a constraint, we can remove once it's fixed as it's not a Composer dependency
